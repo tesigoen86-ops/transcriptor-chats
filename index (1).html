@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Centro de transcripciones</title>
+<style>
+:root{color-scheme:light;--bg:#f4f3fb;--card:#fff;--ink:#1d1b33;--soft:#66637f;--line:#dcd9ee;--acc:#4f46e5}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#14131f;--card:#1f1d30;--ink:#eeecfa;--soft:#aaa7c4;--line:#36334f;--acc:#8b85ff}}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:640px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+h1{font-size:1.4rem;margin:0 0 12px}
+input,select,textarea,button,.subir{font:inherit;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:9px 12px}
+input,select,textarea{width:100%}
+textarea{min-height:200px;margin:6px 0}
+button{cursor:pointer;margin:0 6px 6px 0}
+.subir{display:block;text-align:center;background:var(--acc);color:#fff;font-weight:600;padding:16px;margin:12px 0;cursor:pointer}
+.video{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px;margin-bottom:12px}
+summary{cursor:pointer;font-weight:600;overflow-wrap:anywhere}
+.estado{color:var(--soft);font-size:.9rem}
+h3{font-size:1rem;margin:14px 0 0}
+</style>
+</head>
+<body>
+<h1>Centro de transcripciones</h1>
+<input id="clave" type="password" placeholder="Pega tu API key de Gemini">
+<label>Idioma del resultado
+<select id="idioma"><option>Español</option><option>Inglés</option><option>Portugués</option><option>Francés</option><option>Italiano</option><option>Alemán</option><option value="">Original (sin traducir)</option></select></label>
+<label class="subir">Subir videos o capturas<input id="archivos" type="file" accept="video/*,image/*" multiple hidden></label>
+<input id="buscar" type="search" placeholder="Buscar en las transcripciones">
+<p class="estado">Deja la app abierta mientras transcribe. Si se cierra, sigue al volver a abrirla.</p>
+<div id="lista"></div>
+
+<script>
+const API='https://generativelanguage.googleapis.com';
+const MODELO='gemini-3.8-flash';
+const PROMPT=`Transcribe los chats que aparecen en este archivo.
+- Un elemento por cada burbuja de mensaje, en orden, sin repetir los que siguen visibles al hacer scroll.
+- lado "d" si la burbuja está a la derecha, "i" si está a la izquierda.
+- Si la burbuja es una foto, usa lado "f" y texto vacío.
+- Copia el texto exacto, con sus faltas y emojis. Un mensaje de varias líneas va en una sola línea.
+- Cada vez que cambie a otro chat (otro contacto u otra historia), empieza una parte nueva.
+- No inventes nada.`;
+const ESQUEMA={type:'OBJECT',properties:{partes:{type:'ARRAY',items:{type:'OBJECT',properties:{
+ titulo:{type:'STRING'},mensajes:{type:'ARRAY',items:{type:'OBJECT',properties:{
+ lado:{type:'STRING',enum:['i','d','f']},texto:{type:'STRING'}},required:['lado','texto']}}},required:['titulo','mensajes']}}},required:['partes']};
+
+const $=id=>document.getElementById(id);
+try{const v=localStorage.getItem('idioma');if(v!==null)$('idioma').value=v}catch(e){}
+$('idioma').onchange=()=>{try{localStorage.setItem('idioma',$('idioma').value)}catch(e){}};
+let db,trabajos=[],activos=0;
+const MAX=2; // videos a la vez
+
+try{$('clave').value=localStorage.getItem('clave')||''}catch(e){}
+$('clave').onchange=()=>{try{localStorage.setItem('clave',$('clave').value.trim())}catch(e){}cola()};
+
+const tx=(modo,fn)=>new Promise((ok,no)=>{const t=db.transaction('t',modo),r=fn(t.objectStore('t'));t.oncomplete=()=>ok(r.result);t.onerror=()=>no(t.error)});
+const guardar=j=>tx('readwrite',s=>s.put(j));
+
+const abrir=indexedDB.open('transcripciones',1);
+abrir.onupgradeneeded=()=>abrir.result.createObjectStore('t',{keyPath:'id'});
+abrir.onsuccess=async()=>{
+ db=abrir.result;
+ trabajos=(await tx('readonly',s=>s.getAll())).reverse();
+ trabajos.forEach(j=>{if(j.estado!=='listo'&&j.estado!=='error')j.estado='en cola'});
+ pintar();cola();
+};
+
+$('archivos').onchange=async e=>{
+ for(const f of e.target.files){
+  const j={id:Date.now()+'-'+Math.random().toString(36).slice(2),nombre:f.name,archivo:f,estado:'en cola',partes:[],idioma:$('idioma').value};
+  trabajos.unshift(j);await guardar(j);
+ }
+ e.target.value='';pintar();cola();
+};
+
+function cola(){
+ if(!$('clave').value.trim())return;
+ while(activos<MAX){
+  const j=[...trabajos].reverse().find(x=>x.estado==='en cola');
+  if(!j)break;
+  activos++;
+  procesar(j).finally(()=>{activos--;cola()});
+ }
+}
+
+async function pedir(url,opciones={}){
+ const r=await fetch(url,{...opciones,headers:{'x-goog-api-key':$('clave').value.trim(),...opciones.headers}});
+ if(!r.ok){const e=await r.json().catch(()=>({}));throw new Error(e.error?.message||'Error '+r.status)}
+ return r;
+}
+
+async function procesar(j){
+ const estado=t=>{j.estado=t;pintar()};
+ try{
+  estado('subiendo');
+  const tipo=j.archivo.type||'video/mp4';
+  const inicio=await pedir(API+'/upload/v1beta/files',{method:'POST',headers:{
+   'X-Goog-Upload-Protocol':'resumable','X-Goog-Upload-Command':'start',
+   'X-Goog-Upload-Header-Content-Length':j.archivo.size,'X-Goog-Upload-Header-Content-Type':tipo,
+   'Content-Type':'application/json'},body:JSON.stringify({file:{display_name:j.nombre}})});
+  const subida=await fetch(inicio.headers.get('x-goog-upload-url'),{method:'POST',headers:{
+   'X-Goog-Upload-Offset':'0','X-Goog-Upload-Command':'upload, finalize'},body:j.archivo});
+  let {file}=await subida.json();
+  estado('transcribiendo');
+  while(file.state==='PROCESSING'){
+   await new Promise(r=>setTimeout(r,3000));
+   file=await (await pedir(API+'/v1beta/'+file.name)).json();
+  }
+  if(file.state==='FAILED')throw new Error('Google no pudo leer el archivo');
+  const parte={file_data:{file_uri:file.uri,mime_type:tipo}};
+  if(tipo.startsWith('video'))parte.video_metadata={fps:2};
+  const r=await (await pedir(API+'/v1beta/models/'+MODELO+':generateContent',{method:'POST',
+   headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({contents:[{parts:[parte,{text:PROMPT+(j.idioma?`\n- Traduce al ${j.idioma} cada mensaje y título, manteniendo el tono, la jerga y los emojis. Esto reemplaza la regla de copiar el texto exacto. Lo que ya esté en ${j.idioma} se queda igual.`:'')}]}],
+    generationConfig:{responseMimeType:'application/json',responseSchema:ESQUEMA}})})).json();
+  const c=r.candidates?.[0];
+  if(c?.finishReason!=='STOP')throw new Error('Respuesta incompleta. Prueba con un video más corto.');
+  const datos=JSON.parse(c.content.parts.map(p=>p.text||'').join(''));
+  j.partes=datos.partes.map(p=>({titulo:p.titulo,texto:p.mensajes.map(m=>m.lado==='f'?'f:':m.lado+': '+m.texto.replace(/\n/g,' ')).join('\n')}));
+  j.estado='listo';delete j.archivo;
+ }catch(e){j.estado='error';j.error=e.message}
+ await guardar(j);pintar();
+}
+
+const crear=(tag,texto,padre)=>{const e=document.createElement(tag);e.textContent=texto;padre.append(e);return e};
+const todo=j=>j.partes.map((p,i)=>'Parte '+(i+1)+'\n'+p.texto).join('\n\n');
+const copiar=async(t,b)=>{await navigator.clipboard.writeText(t);b.textContent='Copiado'};
+
+function pintar(){
+ const abiertos=new Set([...document.querySelectorAll('details[open]')].map(d=>d.dataset.id));
+ const q=$('buscar').value.toLowerCase();
+ $('lista').textContent='';
+ if(!trabajos.length)crear('p','Sube tu primer video para empezar.',$('lista'));
+ for(const j of trabajos){
+  if(q&&!(j.nombre+todo(j)).toLowerCase().includes(q))continue;
+  const d=crear('details','',$('lista'));d.className='video';d.dataset.id=j.id;d.open=abiertos.has(j.id);
+  crear('summary',j.nombre,d);
+  crear('div',j.estado==='error'?'Error: '+j.error:j.estado+(j.estado==='listo'?', '+j.partes.length+' parte(s)':''),d).className='estado';
+  j.partes.forEach((p,i)=>{
+   crear('h3','Parte '+(i+1)+': '+p.titulo,d);
+   const a=crear('textarea',p.texto,d);
+   a.onchange=()=>{p.texto=a.value;guardar(j)};
+   const c=crear('button','Copiar parte',d);c.onclick=()=>copiar(p.texto,c);
+   const s=crear('button','Invertir i/d',d);
+   s.onclick=()=>{p.texto=p.texto.replace(/^([id]):/gm,(m,l)=>l==='i'?'d:':'i:');guardar(j);pintar()};
+  });
+  if(j.estado==='listo'){
+   const c=crear('button','Copiar todo',d);c.onclick=()=>copiar(todo(j),c);
+   crear('button','Descargar .txt',d).onclick=()=>{
+    const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([todo(j)],{type:'text/plain'}));
+    a.download=j.nombre+'.txt';a.click();
+   };
+  }
+  if(j.estado==='error'&&j.archivo)crear('button','Reintentar',d).onclick=()=>{j.estado='en cola';pintar();cola()};
+  if(j.estado==='listo'||j.estado==='error')crear('button','Borrar',d).onclick=async e=>{
+   if(e.target.textContent==='Borrar'){e.target.textContent='Toca otra vez para borrar';return}
+   await tx('readwrite',s=>s.delete(j.id));trabajos=trabajos.filter(x=>x!==j);pintar();
+  };
+ }
+}
+$('buscar').oninput=pintar;
+</script>
+</body>
+</html>
